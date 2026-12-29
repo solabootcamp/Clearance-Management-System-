@@ -290,7 +290,7 @@ C:\xampp\php\php.exe
 **Arguments:**
 
 ```text
-C:\xampp\htdocs\clearancewoze_registrar\cron_clearance_delays.php
+C:\xampp\htdocs\CMS-WCU\cron_clearance_delays.php
 ```
 
 **Trigger:**
