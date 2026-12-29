@@ -190,6 +190,12 @@ if ($studentReady) {
 }
 
 $items = [];
+$historyRows = [];
+$borrowedMaterials = [];
+
+if ($studentReady) {
+    $borrowedMaterials = student_borrowed_materials($student['student_id']);
+}
 
 if ($cr) {
 
@@ -214,6 +220,22 @@ if ($cr) {
     $items = $q
         ->get_result()
         ->fetch_all(MYSQLI_ASSOC);
+
+    $hq = $db->prepare(
+        'SELECT h.old_status, h.new_status, h.remark, h.change_note, h.changed_at, o.name AS office_name
+         FROM clearance_item_history h
+         JOIN clearance_items ci ON ci.id = h.clearance_item_id
+         JOIN offices o ON o.id = ci.office_id
+         WHERE ci.clearance_id = ?
+         ORDER BY h.id DESC
+         LIMIT 25'
+    );
+    if ($hq) {
+        $hq->bind_param('i', $cr['id']);
+        $hq->execute();
+        $historyRows = $hq->get_result()->fetch_all(MYSQLI_ASSOC);
+        $hq->close();
+    }
 }
 
 require '../includes/header.php';
@@ -226,6 +248,17 @@ require '../includes/header.php';
 
     <div class="alert danger">
         <?= e($error) ?>
+    </div>
+
+<?php endif; ?>
+
+<?php if (!empty($borrowedMaterials)): ?>
+
+    <div class="alert warning">
+        <strong>Unreturned Borrowed Material(s):</strong>
+        Your clearance cannot be approved until the following material(s) are returned:
+        <?= e(format_borrowed_materials($borrowedMaterials, true)) ?>.
+        Please return them to the responsible office(s).
     </div>
 
 <?php endif; ?>
@@ -279,44 +312,85 @@ require '../includes/header.php';
 
     </div>
 
-<?php else: ?>
+<?php else:
+    $cApproved = 0;
+    $cRejected = 0;
+    $cPending = 0;
+    foreach ($items as $it) {
+        if ($it['status'] === 'APPROVED') $cApproved++;
+        elseif ($it['status'] === 'REJECTED') $cRejected++;
+        else $cPending++;
+    }
+    $cTotal = count($items);
+    $cPct = $cTotal ? (int)round($cApproved / $cTotal * 100) : 0;
+    $cCirc = 2 * M_PI * 44;
+    $cOff = $cCirc * (1 - $cPct / 100);
+?>
 
     <div class="card">
 
-        <h2>
-            Request #<?= $cr['id'] ?>
-        </h2>
+        <div class="section-title-row">
+            <h2>Request #<?= (int)$cr['id'] ?></h2>
+            <div class="actions">
+                <?= status_badge($cr['status']) ?>
+                <?php if ($cRejected > 0): ?>
+                    <a class="btn danger sm" href="resubmit.php">Resubmit Rejected</a>
+                <?php endif; ?>
+                <a class="btn secondary sm" href="certificate_status.php">Certificate Status</a>
+            </div>
+        </div>
 
-        <p>
-
-            <b>Reason:</b>
-
-            <?= e($cr['reason']) ?>
-
-            &nbsp;
-
-            <b>Status:</b>
-
-            <?= status_badge($cr['status']) ?>
-
-        </p>
+        <div class="progress-ring-wrap" style="margin-bottom:18px">
+            <div class="progress-ring">
+                <svg viewBox="0 0 100 100" aria-hidden="true">
+                    <circle class="ring-bg" cx="50" cy="50" r="44"></circle>
+                    <circle class="ring-fg" cx="50" cy="50" r="44"
+                        stroke-dasharray="<?= round($cCirc, 2) ?>"
+                        stroke-dashoffset="<?= round($cOff, 2) ?>"
+                        style="stroke: <?= $cPct === 100 ? '#047857' : ($cRejected > 0 ? '#b91c1c' : '#6b021c') ?>"></circle>
+                </svg>
+                <div class="progress-ring-label">
+                    <strong><?= $cPct ?>%</strong>
+                    <span>Done</span>
+                </div>
+            </div>
+            <div style="flex:1;min-width:220px">
+                <p style="margin:0 0 8px">
+                    <b>Reason:</b> <?= e($cr['reason']) ?>
+                    &nbsp;&bull;&nbsp;
+                    <b>Academic Year:</b> <?= e($cr['academic_year_snapshot'] ?? '-') ?>
+                    &nbsp;&bull;&nbsp;
+                    <b>Semester:</b> <?= e($cr['semester']) ?>
+                </p>
+                <div class="progress" style="margin-bottom:8px"><div style="width:<?= $cPct ?>%"></div></div>
+                <div class="chart-legend" style="margin-top:0">
+                    <span><span class="legend-dot" style="background:#10b981"></span>Approved: <strong><?= $cApproved ?></strong></span>
+                    <span><span class="legend-dot" style="background:#f59e0b"></span>Pending: <strong><?= $cPending ?></strong></span>
+                    <span><span class="legend-dot" style="background:#ef4444"></span>Rejected: <strong><?= $cRejected ?></strong></span>
+                </div>
+            </div>
+        </div>
 
         <div class="table-wrap">
 
             <table>
 
+                <thead>
                 <tr>
                     <th>Office</th>
                     <th>Status</th>
                     <th>Remark</th>
+                    <th>Reviewed At</th>
                 </tr>
+                </thead>
+                <tbody>
 
                 <?php foreach ($items as $i): ?>
 
                     <tr>
 
                         <td>
-                            <?= e($i['name']) ?>
+                            <strong><?= e($i['name']) ?></strong>
                         </td>
 
                         <td>
@@ -324,24 +398,40 @@ require '../includes/header.php';
                         </td>
 
                         <td>
-                            <?= e($i['remark']) ?>
+                            <?= e($i['remark'] ?: '—') ?>
+                        </td>
+
+                        <td>
+                            <small><?= e($i['reviewed_at'] ?? '—') ?></small>
                         </td>
 
                     </tr>
 
                 <?php endforeach; ?>
+                </tbody>
 
             </table>
 
         </div>
 
-        <?php if ($cr['status'] === 'COMPLETED'): ?>
-
-          
-
-        <?php endif; ?>
-
     </div>
+
+    <?php if (!empty($historyRows)): ?>
+        <div class="card">
+            <h2>Decision Timeline</h2>
+            <div class="timeline">
+                <?php foreach ($historyRows as $hr): ?>
+                    <div class="timeline-item">
+                        <h4><?= e($hr['office_name']) ?>: <?= e($hr['old_status']) ?> &rarr; <?= e($hr['new_status']) ?></h4>
+                        <p>
+                            <?= e($hr['remark'] ?: ($hr['change_note'] ?: 'Status updated')) ?>
+                            &bull; <small><?= e($hr['changed_at']) ?></small>
+                        </p>
+                    </div>
+                <?php endforeach; ?>
+            </div>
+        </div>
+    <?php endif; ?>
 
 <?php endif; ?>
 

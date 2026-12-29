@@ -125,6 +125,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         /*
         |--------------------------------------------------------------------------
+        | BLOCK APPROVAL IF STUDENT HAS UNRETURNED BORROWED MATERIALS
+        |--------------------------------------------------------------------------
+        */
+
+        if ($status === 'APPROVED') {
+            $borrowedForOffice = student_borrowed_materials($row['student_id'], $officeId, true);
+            if (!empty($borrowedForOffice)) {
+                throw new Exception(
+                    'Cannot approve this student while borrowed material(s) remain unreturned in '
+                    . $office['office_name']
+                    . ': '
+                    . format_borrowed_materials($borrowedForOffice, false)
+                    . '. Mark all borrowed material(s) as returned in Material Lending first.'
+                );
+            }
+        }
+
+        /*
+        |--------------------------------------------------------------------------
         | SAVE OFFICE DECISION
         |--------------------------------------------------------------------------
         */
@@ -428,6 +447,8 @@ $q->execute();
 
 $rows = $q->get_result()->fetch_all(MYSQLI_ASSOC);
 
+$allBorrowedByStudent = borrowed_materials_by_student(null);
+
 /*
 |--------------------------------------------------------------------------
 | CALCULATE OFFICE STATISTICS
@@ -437,11 +458,23 @@ $rows = $q->get_result()->fetch_all(MYSQLI_ASSOC);
 $pendingCount = 0;
 $approvedCount = 0;
 $rejectedCount = 0;
+$blockedCount = 0;
 
 foreach ($rows as $row) {
+    $studentItems = $allBorrowedByStudent[$row['student_id']] ?? [];
+    $isOfficeBlocked = false;
+    foreach ($studentItems as $b) {
+        if ((int)$b['office_id'] === $officeId) {
+            $isOfficeBlocked = true;
+            break;
+        }
+    }
 
     if ($row['status'] === 'PENDING') {
         $pendingCount++;
+        if ($isOfficeBlocked) {
+            $blockedCount++;
+        }
     }
 
     if ($row['status'] === 'APPROVED') {
@@ -480,11 +513,15 @@ require '../includes/header.php';
 
     </div>
 
+    <div class="actions no-print">
+        <button type="button" class="btn secondary" data-print>Print List</button>
+    </div>
+
 </div>
 
 <div class="grid">
 
-    <div class="stat">
+    <div class="stat accent-warning">
 
         <span>Pending</span>
 
@@ -492,7 +529,15 @@ require '../includes/header.php';
 
     </div>
 
-    <div class="stat">
+    <div class="stat accent-danger">
+
+        <span>Blocked by Material</span>
+
+        <strong><?= $blockedCount ?></strong>
+
+    </div>
+
+    <div class="stat accent-success">
 
         <span>Approved</span>
 
@@ -500,7 +545,7 @@ require '../includes/header.php';
 
     </div>
 
-    <div class="stat">
+    <div class="stat accent-danger">
 
         <span>Rejected</span>
 
@@ -510,23 +555,58 @@ require '../includes/header.php';
 
 </div>
 
+<div class="alert warning">
+    <strong>Important:</strong>
+    A student cannot be approved while they have any unreturned borrowed material(s)
+    from your office. All borrowed items must be marked returned in
+    <strong>Material Lending</strong> before approval.
+</div>
+
 <div class="card">
+
+    <div class="table-toolbar" data-filter-table="reviewTable">
+        <div class="filter-pills">
+            <button type="button" class="filter-pill active" data-filter-value="all">All <span class="pill-count"><?= count($rows) ?></span></button>
+            <button type="button" class="filter-pill" data-filter-value="pending">Pending <span class="pill-count"><?= $pendingCount ?></span></button>
+            <button type="button" class="filter-pill" data-filter-value="blocked">Blocked <span class="pill-count"><?= $blockedCount ?></span></button>
+            <button type="button" class="filter-pill" data-filter-value="approved">Approved <span class="pill-count"><?= $approvedCount ?></span></button>
+            <button type="button" class="filter-pill" data-filter-value="rejected">Rejected <span class="pill-count"><?= $rejectedCount ?></span></button>
+        </div>
+        <input type="text" class="live-search-input" data-table-search placeholder="Search student ID, name, department...">
+        <span class="table-match-count" data-match-count></span>
+    </div>
 
     <div class="table-wrap">
 
-        <table>
+        <table id="reviewTable">
 
+            <thead>
             <tr>
-                <th>Student</th>
-                <th>Clearance Request</th>
-                <th>Overall Progress</th>
-                <th>Your Office Decision</th>
+                <th data-sort-key>Student</th>
+                <th data-sort-key>Clearance Request</th>
+                <th data-sort-key>Overall Progress</th>
+                <th data-sort-key>Your Office Decision</th>
                 <th>Action</th>
             </tr>
+            </thead>
+            <tbody>
 
             <?php foreach ($rows as $r): ?>
+                <?php
+                    $studentAllBorrowed = $allBorrowedByStudent[$r['student_id']] ?? [];
+                    $officeBorrowed = array_values(array_filter(
+                        $studentAllBorrowed,
+                        static fn(array $b): bool => (int)$b['office_id'] === $officeId
+                    ));
+                    $otherBorrowed = array_values(array_filter(
+                        $studentAllBorrowed,
+                        static fn(array $b): bool => (int)$b['office_id'] !== $officeId
+                    ));
+                    $hasOfficeBorrowed = !empty($officeBorrowed);
+                    $filterTags = strtolower($r['status']) . ($hasOfficeBorrowed && $r['status'] === 'PENDING' ? ' blocked' : '');
+                ?>
 
-                <tr>
+                <tr data-row data-filter-tags="<?= e($filterTags) ?>">
 
                     <td>
 
@@ -549,6 +629,22 @@ require '../includes/header.php';
                         <small>
                             <?= e($r['department']) ?>
                         </small>
+
+                        <?php if ($hasOfficeBorrowed): ?>
+                            <br>
+                            <span class="badge danger">Unreturned Material</span>
+                            <br>
+                            <small>
+                                <?= e(format_borrowed_materials($officeBorrowed, false)) ?>
+                            </small>
+                        <?php elseif (!empty($otherBorrowed)): ?>
+                            <br>
+                            <span class="badge warning">Borrowed Elsewhere</span>
+                            <br>
+                            <small>
+                                <?= e(format_borrowed_materials($otherBorrowed, true)) ?>
+                            </small>
+                        <?php endif; ?>
 
                     </td>
 
@@ -632,11 +728,11 @@ require '../includes/header.php';
 
                                 <select name="status" required>
 
-                                    <option value="APPROVED">
-                                        Approve
+                                    <option value="APPROVED" <?= $hasOfficeBorrowed ? 'disabled' : '' ?>>
+                                        <?= $hasOfficeBorrowed ? 'Approve (Blocked — material not returned)' : 'Approve' ?>
                                     </option>
 
-                                    <option value="REJECTED">
+                                    <option value="REJECTED" <?= $hasOfficeBorrowed ? 'selected' : '' ?>>
                                         Reject
                                     </option>
 
@@ -645,8 +741,11 @@ require '../includes/header.php';
                                 <button class="btn" type="submit">
                                     <?= (int)($r['rejection_count'] ?? 0) > 0 ? 'Submit Reapproval Decision' : 'Submit Decision' ?>
                                 </button>
+                                <?php if ($hasOfficeBorrowed): ?>
+                                    <br><small class="muted">Approval is blocked until all borrowed material(s) in your office are marked returned in <a href="lends.php?q=<?= urlencode($r['student_id']) ?>">Material Lending</a>.</small>
+                                <?php endif; ?>
                                 <?php if ((int)($r['rejection_count'] ?? 0) > 0): ?>
-                                    <small class="muted">Student resubmitted this item. Your new decision will replace its current PENDING status with APPROVED or REJECTED.</small>
+                                    <br><small class="muted">Student resubmitted this item. Your new decision will replace its current PENDING status with APPROVED or REJECTED.</small>
                                 <?php endif; ?>
 
                             </form>
@@ -679,6 +778,8 @@ require '../includes/header.php';
                 </tr>
 
             <?php endif; ?>
+            <tr data-dynamic-empty style="display:none"><td colspan="5" class="empty">No matching clearance reviews found.</td></tr>
+            </tbody>
 
         </table>
 

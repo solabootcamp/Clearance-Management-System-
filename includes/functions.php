@@ -472,3 +472,134 @@ function csv_download(
     exit;
 }
 
+
+function student_borrowed_materials(
+    string $studentId,
+    ?int $officeId = null,
+    bool $forUpdate = false
+): array {
+
+    global $db;
+
+    $sql = "SELECT
+                l.id,
+                l.student_id,
+                l.quantity,
+                l.borrowed_at,
+                m.id AS material_id,
+                m.name AS material_name,
+                m.office_id,
+                o.name AS office_name
+            FROM lends l
+            JOIN materials m ON m.id = l.material_id
+            JOIN offices o ON o.id = m.office_id
+            WHERE l.student_id = ?
+              AND l.status = 'BORROWED'";
+
+    if ($officeId !== null) {
+        $sql .= ' AND m.office_id = ?';
+    }
+
+    $sql .= ' ORDER BY l.borrowed_at DESC, l.id DESC';
+
+    if ($forUpdate) {
+        $sql .= ' FOR UPDATE';
+    }
+
+    $s = $db->prepare($sql);
+
+    if (!$s) {
+        throw new RuntimeException('Borrowed materials query failed: ' . $db->error);
+    }
+
+    if ($officeId !== null) {
+        $s->bind_param('si', $studentId, $officeId);
+    } else {
+        $s->bind_param('s', $studentId);
+    }
+
+    if (!$s->execute()) {
+        throw new RuntimeException('Borrowed materials lookup failed: ' . $s->error);
+    }
+
+    $rows = $s->get_result()->fetch_all(MYSQLI_ASSOC);
+    $s->close();
+
+    return $rows;
+}
+
+
+function borrowed_materials_by_student(
+    ?int $officeId = null
+): array {
+
+    global $db;
+
+    $sql = "SELECT
+                l.id,
+                l.student_id,
+                l.quantity,
+                l.borrowed_at,
+                m.id AS material_id,
+                m.name AS material_name,
+                m.office_id,
+                o.name AS office_name
+            FROM lends l
+            JOIN materials m ON m.id = l.material_id
+            JOIN offices o ON o.id = m.office_id
+            WHERE l.status = 'BORROWED'";
+
+    if ($officeId !== null) {
+        $sql .= ' AND m.office_id = ?';
+    }
+
+    $sql .= ' ORDER BY l.borrowed_at DESC, l.id DESC';
+
+    $s = $db->prepare($sql);
+
+    if (!$s) {
+        error_log('borrowed_materials_by_student prepare failed: ' . $db->error);
+        return [];
+    }
+
+    if ($officeId !== null) {
+        $s->bind_param('i', $officeId);
+    }
+
+    if (!$s->execute()) {
+        error_log('borrowed_materials_by_student execute failed: ' . $s->error);
+        return [];
+    }
+
+    $grouped = [];
+    $result = $s->get_result();
+
+    while ($row = $result->fetch_assoc()) {
+        $grouped[$row['student_id']][] = $row;
+    }
+
+    $s->close();
+
+    return $grouped;
+}
+
+
+function format_borrowed_materials(
+    array $borrowed,
+    bool $includeOffice = true
+): string {
+
+    $parts = [];
+
+    foreach ($borrowed as $item) {
+        $label = $item['material_name'] . ' (x' . (int)$item['quantity'];
+        if ($includeOffice && !empty($item['office_name'])) {
+            $label .= ', ' . $item['office_name'];
+        }
+        $label .= ')';
+        $parts[] = $label;
+    }
+
+    return implode('; ', $parts);
+}
+

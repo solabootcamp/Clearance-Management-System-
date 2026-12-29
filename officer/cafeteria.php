@@ -15,6 +15,7 @@ if (strcasecmp($officeName, 'Cafeteria') !== 0 || !$officeId) {
 
 $search = trim($_GET['student_id'] ?? '');
 $student = null;
+$studentBorrowed = [];
 $error = '';
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
@@ -49,6 +50,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     try {
         $db->begin_transaction();
+
+        if ($cardReceived) {
+            $borrowedForCafeteria = student_borrowed_materials($studentId, $officeId, true);
+            if (!empty($borrowedForCafeteria)) {
+                $db->rollback();
+                flash(
+                    'danger',
+                    'Cannot approve Cafeteria clearance while borrowed material(s) remain unreturned: '
+                    . format_borrowed_materials($borrowedForCafeteria, false)
+                    . '. Mark them returned in Material Lending first.'
+                );
+                redirect('cafeteria.php?student_id='.rawurlencode($studentId));
+            }
+        }
 
         $q = $db->prepare("INSERT INTO cafeteria_checks
             (student_id, meal_card_status, card_received, remark, checked_by, checked_at, card_received_at)
@@ -154,6 +169,10 @@ if ($search !== '') {
         $q->execute();
         $student = $q->get_result()->fetch_assoc();
         $q->close();
+
+        if ($student) {
+            $studentBorrowed = student_borrowed_materials($student['student_id'], $officeId);
+        }
     }
 }
 
@@ -181,16 +200,23 @@ require '../includes/header.php';
     <p><b>Student ID:</b> <?= e($student['student_id']) ?> &nbsp; <b>Department:</b> <?= e($student['department']) ?></p>
     <p><b>Meal card status:</b> <?= e($student['meal_card_status'] ?? 'PENDING') ?></p>
     <?php if (!empty($student['card_received_at'])): ?><p><b>Card received:</b> <?= e($student['card_received_at']) ?></p><?php endif; ?>
+    <?php if (!empty($studentBorrowed)): ?>
+        <div class="alert danger">
+            <strong>Approval Blocked:</strong> This student has unreturned Cafeteria material(s):
+            <?= e(format_borrowed_materials($studentBorrowed, false)) ?>.
+            Return them in <a href="lends.php?q=<?= urlencode($student['student_id']) ?>">Material Lending</a> before approving Cafeteria clearance.
+        </div>
+    <?php endif; ?>
     <form method="post">
         <input type="hidden" name="csrf" value="<?= e(csrf_token()) ?>">
         <input type="hidden" name="student_id" value="<?= e($student['student_id']) ?>">
         <div class="form-group">
             <label>Physical meal card verification</label>
             <label class="checkbox-label">
-                <input type="checkbox" name="card_received" value="1" <?= !empty($student['card_received']) ? 'checked' : '' ?>>
+                <input type="checkbox" name="card_received" value="1" <?= !empty($student['card_received']) ? 'checked' : '' ?> <?= !empty($studentBorrowed) ? 'disabled' : '' ?>>
                 I confirm that the student's physical meal card is in my hand and has been received.
             </label>
-            <small class="muted">Do not check this box if the student has not handed over the actual meal card.</small>
+            <small class="muted"><?= !empty($studentBorrowed) ? 'Disabled until all unreturned Cafeteria materials are returned.' : 'Do not check this box if the student has not handed over the actual meal card.' ?></small>
         </div>
         <div class="form-group"><label>Remark</label><input name="remark" value="<?= e($student['remark'] ?? '') ?>" placeholder="Optional remark"></div>
         <button class="btn success">Save and Update Cafeteria Clearance</button>

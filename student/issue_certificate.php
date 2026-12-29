@@ -54,6 +54,19 @@ if (($cr['certificate_status'] ?? '') === 'REVOKED') {
     exit;
 }
 
+if (($cr['final_decision'] ?? 'PENDING') === 'APPROVED') {
+    $borrowed = student_borrowed_materials($st['student_id']);
+    if (!empty($borrowed)) {
+        echo json_encode([
+            'success' => false,
+            'message' => 'Certificate cannot be issued while borrowed material(s) remain unreturned: '
+                . format_borrowed_materials($borrowed, true)
+                . '.'
+        ]);
+        exit;
+    }
+}
+
 $q = $db->prepare("UPDATE clearance_requests SET certificate_status='CURRENT', certificate_issued_at=COALESCE(certificate_issued_at,NOW()) WHERE id=?");
 
 if (!$q) {

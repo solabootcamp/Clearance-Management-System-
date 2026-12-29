@@ -78,73 +78,104 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         redirect('approvals.php');
     }
 
-    $q = $db->prepare(
-        'SELECT
-            cr.*,
-            s.user_id,
-            CONCAT(s.first_name, " ", s.middle_name, " ", s.last_name) AS student_name
-         FROM clearance_requests cr
-         JOIN students s ON s.student_id = cr.student_id
-         WHERE cr.id = ?
-         LIMIT 1'
-    );
+    $db->begin_transaction();
 
-    if (!$q) {
-        die('Database error: ' . e($db->error));
-    }
+    try {
+        $q = $db->prepare(
+            'SELECT
+                cr.*,
+                s.user_id,
+                CONCAT(s.first_name, " ", s.middle_name, " ", s.last_name) AS student_name
+             FROM clearance_requests cr
+             JOIN students s ON s.student_id = cr.student_id
+             WHERE cr.id = ?
+             LIMIT 1
+             FOR UPDATE'
+        );
 
-    $q->bind_param('i', $id);
-    $q->execute();
-    $r = $q->get_result()->fetch_assoc();
+        if (!$q) {
+            throw new RuntimeException('Database error: ' . $db->error);
+        }
 
-    if (!$r) {
-        flash('danger', 'Clearance request not found.');
+        $q->bind_param('i', $id);
+        $q->execute();
+        $r = $q->get_result()->fetch_assoc();
+
+        if (!$r) {
+            $db->rollback();
+            flash('danger', 'Clearance request not found.');
+            redirect('approvals.php');
+        }
+
+        if ($action === 'APPROVE' && $r['status'] !== 'COMPLETED') {
+            $db->rollback();
+            flash('danger', 'You can approve only after all required offices have approved the student.');
+            redirect('approvals.php');
+        }
+
+        $borrowedMaterials = student_borrowed_materials($r['student_id'], null, true);
+
+        if ($action === 'APPROVE' && !empty($borrowedMaterials)) {
+            $db->rollback();
+            flash(
+                'danger',
+                'Cannot approve this student while borrowed material(s) have not been returned: '
+                . format_borrowed_materials($borrowedMaterials, true)
+                . '. All materials must be returned before final approval.'
+            );
+            redirect('approvals.php');
+        }
+
+        $decision = $action === 'APPROVE'
+            ? 'APPROVED'
+            : ($action === 'REJECT' ? 'REJECTED' : 'FREE');
+
+        // FREE is an explicit Registrar override: it releases the student even
+        // when one or more office decisions are still pending or rejected.
+        $newStatus = $decision === 'REJECTED' ? 'REJECTED' : 'COMPLETED';
+
+        $q = $db->prepare(
+            'UPDATE clearance_requests
+             SET status = ?,
+                 final_decision = ?,
+                 final_remark = ?,
+                 final_approved_by = ?,
+                 final_approved_at = NOW(),
+                 certificate_status = "NOT_ISSUED",
+                 certificate_issued_at = NULL,
+                 certificate_revoked_at = NULL,
+                 certificate_revoked_by = NULL,
+                 certificate_revoke_reason = NULL
+             WHERE id = ?'
+        );
+
+        if (!$q) {
+            throw new RuntimeException('Database error: ' . $db->error);
+        }
+
+        $q->bind_param(
+            'sssii',
+            $newStatus,
+            $decision,
+            $remark,
+            $registrarId,
+            $id
+        );
+
+        if (!$q->execute()) {
+            throw new RuntimeException('Could not save Registrar decision: ' . $q->error);
+        }
+
+        $db->commit();
+    } catch (Throwable $e) {
+        $db->rollback();
+        flash('danger', $e->getMessage());
         redirect('approvals.php');
     }
 
-    if ($action === 'APPROVE' && $r['status'] !== 'COMPLETED') {
-        flash('danger', 'You can approve only after all required offices have approved the student.');
-        redirect('approvals.php');
-    }
-
-    $decision = $action === 'APPROVE'
-        ? 'APPROVED'
-        : ($action === 'REJECT' ? 'REJECTED' : 'FREE');
-
-    // FREE is an explicit Registrar override: it releases the student even
-    // when one or more office decisions are still pending or rejected.
-    $newStatus = $decision === 'REJECTED' ? 'REJECTED' : 'COMPLETED';
-
-    $q = $db->prepare(
-        'UPDATE clearance_requests
-         SET status = ?,
-             final_decision = ?,
-             final_remark = ?,
-             final_approved_by = ?,
-             final_approved_at = NOW(),
-             certificate_status = "NOT_ISSUED",
-             certificate_issued_at = NULL,
-             certificate_revoked_at = NULL,
-             certificate_revoked_by = NULL,
-             certificate_revoke_reason = NULL
-         WHERE id = ?'
-    );
-
-    if (!$q) {
-        die('Database error: ' . e($db->error));
-    }
-
-    $q->bind_param(
-        'sssii',
-        $newStatus,
-        $decision,
-        $remark,
-        $registrarId,
-        $id
-    );
-
-    if (!$q->execute()) {
-        die('Could not save Registrar decision: ' . e($q->error));
+    $auditNote = $remark !== '' ? $remark : 'Final approval granted';
+    if ($decision === 'FREE' && !empty($borrowedMaterials)) {
+        $auditNote .= ' [Unreturned materials at override: ' . format_borrowed_materials($borrowedMaterials, true) . ']';
     }
 
     $notificationTitle = match ($decision) {
@@ -165,7 +196,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         'REGISTRAR_FINAL_' . $decision,
         'clearance',
         (string)$id,
-        $remark !== '' ? $remark : 'Final approval granted'
+        $auditNote
     );
 
     flash(
@@ -205,6 +236,30 @@ if (!$result) {
 
 $rows = $result->fetch_all(MYSQLI_ASSOC);
 
+$borrowedByStudent = borrowed_materials_by_student(null);
+
+$readyCount = 0;
+$blockedCount = 0;
+$pendingFinalCount = 0;
+$approvedFinalCount = 0;
+$freeCount = 0;
+$rejectedFinalCount = 0;
+foreach ($rows as $r) {
+    $d = ($r['final_decision'] ?? '') !== '' ? $r['final_decision'] : 'PENDING';
+    $hasB = !empty($borrowedByStudent[$r['student_id']]);
+    if ($hasB) $blockedCount++;
+    if ($d === 'PENDING') {
+        $pendingFinalCount++;
+        if ($r['status'] === 'COMPLETED' && !$hasB) $readyCount++;
+    } elseif ($d === 'APPROVED') {
+        $approvedFinalCount++;
+    } elseif ($d === 'FREE') {
+        $freeCount++;
+    } elseif ($d === 'REJECTED') {
+        $rejectedFinalCount++;
+    }
+}
+
 require '../includes/header.php';
 
 ?>
@@ -217,28 +272,58 @@ require '../includes/header.php';
             Approve, Reject, or Free/Clear the student.
         </div>
     </div>
+    <div class="actions no-print">
+        <button type="button" class="btn secondary" data-print>Print List</button>
+    </div>
+</div>
+
+<div class="grid">
+    <div class="stat accent-success"><span>Ready to Approve</span><strong><?= $readyCount ?></strong><small>Offices &amp; materials clear</small></div>
+    <div class="stat accent-danger"><span>Blocked by Material</span><strong><?= $blockedCount ?></strong><small>Unreturned borrowed items</small></div>
+    <div class="stat accent-warning"><span>Pending Final</span><strong><?= $pendingFinalCount ?></strong><small>Awaiting decision</small></div>
+    <div class="stat accent-success"><span>Final Approved</span><strong><?= $approvedFinalCount ?></strong><small>Approved requests</small></div>
+    <div class="stat accent-info"><span>Free / Override</span><strong><?= $freeCount ?></strong><small>Registrar overrides</small></div>
+    <div class="stat accent-danger"><span>Rejected</span><strong><?= $rejectedFinalCount ?></strong><small>Final rejections</small></div>
 </div>
 
 <div class="alert warning">
     <strong>Important:</strong>
-    Approve is available only after all offices approve the student.
+    Approve is available only after all offices approve the student <strong>and</strong>
+    no borrowed materials remain unreturned in any office.
     Reject and Free require a written reason. Free is a Registrar override
     that releases the student from remaining clearance requirements.
 </div>
 
 <div class="card">
+    <div class="table-toolbar" data-filter-table="approvalsTable">
+        <div class="filter-pills">
+            <button type="button" class="filter-pill active" data-filter-value="all">All <span class="pill-count"><?= count($rows) ?></span></button>
+            <button type="button" class="filter-pill" data-filter-value="ready">Ready <span class="pill-count"><?= $readyCount ?></span></button>
+            <button type="button" class="filter-pill" data-filter-value="blocked">Blocked <span class="pill-count"><?= $blockedCount ?></span></button>
+            <button type="button" class="filter-pill" data-filter-value="pending">Pending <span class="pill-count"><?= $pendingFinalCount ?></span></button>
+            <button type="button" class="filter-pill" data-filter-value="approved">Approved <span class="pill-count"><?= $approvedFinalCount ?></span></button>
+            <button type="button" class="filter-pill" data-filter-value="free">Free <span class="pill-count"><?= $freeCount ?></span></button>
+            <button type="button" class="filter-pill" data-filter-value="rejected">Rejected <span class="pill-count"><?= $rejectedFinalCount ?></span></button>
+        </div>
+        <input type="text" class="live-search-input" data-table-search placeholder="Search student ID, name, department...">
+        <span class="table-match-count" data-match-count></span>
+    </div>
     <div class="table-wrap">
-        <table>
+        <table id="approvalsTable">
+            <thead>
             <tr>
-                <th>Request</th>
-                <th>Student</th>
-                <th>Department</th>
-                <th>Academic Year</th>
-                <th>Office Status</th>
-                <th>Registrar Decision</th>
+                <th data-sort-key>Request</th>
+                <th data-sort-key>Student</th>
+                <th data-sort-key>Department</th>
+                <th data-sort-key>Academic Year</th>
+                <th data-sort-key>Office Status</th>
+                <th>Borrowed Materials</th>
+                <th data-sort-key>Registrar Decision</th>
                 <th>Remark</th>
                 <th>Action</th>
             </tr>
+            </thead>
+            <tbody>
 
             <?php foreach ($rows as $r): ?>
                 <?php
@@ -246,8 +331,12 @@ require '../includes/header.php';
                     if ($decision === '') {
                         $decision = 'PENDING';
                     }
+                    $studentBorrowed = $borrowedByStudent[$r['student_id']] ?? [];
+                    $hasBorrowed = !empty($studentBorrowed);
+                    $canApprove = $r['status'] === 'COMPLETED' && !$hasBorrowed;
+                    $rowTags = strtolower($decision) . ($hasBorrowed ? ' blocked' : '') . (($decision === 'PENDING' && $canApprove) ? ' ready' : '');
                 ?>
-                <tr>
+                <tr data-row data-filter-tags="<?= e($rowTags) ?>">
                     <td>#<?= (int)$r['id'] ?></td>
 
                     <td>
@@ -263,6 +352,16 @@ require '../includes/header.php';
                     </td>
 
                     <td><?= status_badge($r['status']) ?></td>
+
+                    <td>
+                        <?php if ($hasBorrowed): ?>
+                            <span class="badge danger">Not Returned (<?= count($studentBorrowed) ?>)</span>
+                            <br>
+                            <small><?= e(format_borrowed_materials($studentBorrowed, true)) ?></small>
+                        <?php else: ?>
+                            <span class="badge success">None</span>
+                        <?php endif; ?>
+                    </td>
 
                     <td>
                         <?= status_badge($decision) ?>
@@ -289,8 +388,8 @@ require '../includes/header.php';
 
                                 <select name="action" required>
                                     <option value="">Select decision</option>
-                                    <option value="APPROVE" <?= $r['status'] === 'COMPLETED' ? '' : 'disabled' ?>>
-                                        Approve
+                                    <option value="APPROVE" <?= $canApprove ? '' : 'disabled' ?>>
+                                        <?= $hasBorrowed ? 'Approve (Blocked — material not returned)' : 'Approve' ?>
                                     </option>
                                     <option value="REJECT">Reject</option>
                                     <option value="FREE">Free / Clear Student</option>
@@ -299,6 +398,9 @@ require '../includes/header.php';
                                 <button class="btn success" type="submit">
                                     Save Final Decision
                                 </button>
+                                <?php if ($hasBorrowed): ?>
+                                    <br><small class="muted">Approval is blocked until all borrowed material(s) are returned.</small>
+                                <?php endif; ?>
                             </form>
                         <?php else: ?>
                             <span class="small">Decision recorded</span>
@@ -316,9 +418,11 @@ require '../includes/header.php';
 
             <?php if (!$rows): ?>
                 <tr>
-                    <td colspan="8" class="empty">No clearance requests found.</td>
+                    <td colspan="9" class="empty">No clearance requests found.</td>
                 </tr>
             <?php endif; ?>
+            <tr data-dynamic-empty style="display:none"><td colspan="9" class="empty">No matching clearance requests found.</td></tr>
+            </tbody>
         </table>
     </div>
 </div>

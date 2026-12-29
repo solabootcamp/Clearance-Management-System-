@@ -120,6 +120,18 @@ $office = $db->query(
      ORDER BY o.sort_order"
 )->fetch_all(MYSQLI_ASSOC);
 
+$unreturnedRows = $db->query(
+    "SELECT l.id, l.student_id, CONCAT(s.first_name,' ',s.last_name) AS student_name,
+            s.department, m.name AS material_name, o.name AS office_name,
+            l.quantity, l.borrowed_at
+     FROM lends l
+     JOIN students s ON s.student_id = l.student_id
+     JOIN materials m ON m.id = l.material_id
+     JOIN offices o ON o.id = m.office_id
+     WHERE l.status = 'BORROWED'
+     ORDER BY l.borrowed_at ASC"
+)->fetch_all(MYSQLI_ASSOC);
+
 require '../includes/header.php';
 
 ?>
@@ -129,16 +141,19 @@ require '../includes/header.php';
         <h1>Clearance Reports</h1>
 
         <div class="subtext">
-            Filter, review and export clearance data.
+            Filter, visualize, print, and export clearance and material lending data.
         </div>
     </div>
 
-    <a
-        class="btn"
-        href="export.php?academic_year=<?= urlencode($academic) ?>&semester=<?= urlencode($semester) ?>&department=<?= urlencode($department) ?>"
-    >
-        Export CSV
-    </a>
+    <div class="actions no-print">
+        <button type="button" class="btn secondary" data-print>Print Report</button>
+        <a
+            class="btn"
+            href="export.php?academic_year=<?= urlencode($academic) ?>&semester=<?= urlencode($semester) ?>&department=<?= urlencode($department) ?>"
+        >
+            Export CSV
+        </a>
+    </div>
 </div>
 
 <div class="card">
@@ -243,61 +258,132 @@ require '../includes/header.php';
 
 </div>
 
+<div class="dashboard-columns wide-left" style="margin-bottom:20px">
+    <div class="card">
+        <h2>Office Performance Chart</h2>
+        <div class="chart-list">
+            <?php foreach ($office as $o):
+                $a = (int)($o['approved'] ?? 0);
+                $p = (int)($o['pending'] ?? 0);
+                $rj = (int)($o['rejected'] ?? 0);
+                $tot = max(1, $a + $p + $rj);
+            ?>
+                <div class="chart-row">
+                    <div class="chart-row-head">
+                        <strong><?= e($o['name']) ?></strong>
+                        <span><?= $a ?> approved &bull; <?= $p ?> pending &bull; <?= $rj ?> rejected</span>
+                    </div>
+                    <div class="stacked-bar">
+                        <div class="seg-approved" style="width:<?= round($a / $tot * 100, 1) ?>%"></div>
+                        <div class="seg-pending" style="width:<?= round($p / $tot * 100, 1) ?>%"></div>
+                        <div class="seg-rejected" style="width:<?= round($rj / $tot * 100, 1) ?>%"></div>
+                    </div>
+                </div>
+            <?php endforeach; ?>
+        </div>
+        <div class="chart-legend">
+            <span><span class="legend-dot" style="background:#10b981"></span>Approved</span>
+            <span><span class="legend-dot" style="background:#f59e0b"></span>Pending</span>
+            <span><span class="legend-dot" style="background:#ef4444"></span>Rejected</span>
+        </div>
+    </div>
+
+    <div class="card">
+        <h2>Office Totals</h2>
+        <div class="table-wrap">
+            <table>
+                <thead>
+                <tr>
+                    <th>Office</th>
+                    <th>Approved</th>
+                    <th>Rejected</th>
+                    <th>Pending</th>
+                </tr>
+                </thead>
+                <tbody>
+                <?php foreach ($office as $o): ?>
+                    <tr>
+                        <td><?= e($o['name']) ?></td>
+                        <td><?= e((string)($o['approved'] ?? 0)) ?></td>
+                        <td><?= e((string)($o['rejected'] ?? 0)) ?></td>
+                        <td><?= e((string)($o['pending'] ?? 0)) ?></td>
+                    </tr>
+                <?php endforeach; ?>
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+
 <div class="card">
-    <h2>Office Performance</h2>
-
-    <table>
-        <tr>
-            <th>Office</th>
-            <th>Approved</th>
-            <th>Rejected</th>
-            <th>Pending</th>
-        </tr>
-
-        <?php foreach ($office as $o): ?>
-
-            <tr>
-                <td>
-                    <?= e($o['name']) ?>
-                </td>
-
-                <td>
-                    <?= e((string)($o['approved'] ?? 0)) ?>
-                </td>
-
-                <td>
-                    <?= e((string)($o['rejected'] ?? 0)) ?>
-                </td>
-
-                <td>
-                    <?= e((string)($o['pending'] ?? 0)) ?>
-                </td>
-            </tr>
-
-        <?php endforeach; ?>
-
-    </table>
+    <div class="section-title-row">
+        <h2>Unreturned Borrowed Materials Report</h2>
+        <span class="badge <?= count($unreturnedRows) > 0 ? 'danger' : 'success' ?>"><?= count($unreturnedRows) ?> active</span>
+    </div>
+    <?php if (!$unreturnedRows): ?>
+        <div class="alert success">All borrowed materials across every office have been returned.</div>
+    <?php else: ?>
+        <div class="table-wrap">
+            <table>
+                <thead>
+                <tr>
+                    <th data-sort-key>Student</th>
+                    <th data-sort-key>Department</th>
+                    <th data-sort-key>Material</th>
+                    <th data-sort-key>Office</th>
+                    <th data-sort-key>Qty</th>
+                    <th data-sort-key>Borrowed</th>
+                    <th>Age</th>
+                </tr>
+                </thead>
+                <tbody>
+                <?php $repNow = time(); foreach ($unreturnedRows as $ur):
+                    $uts = strtotime((string)$ur['borrowed_at']);
+                    $udays = $uts ? max(0, (int)floor(($repNow - $uts) / 86400)) : 0;
+                ?>
+                    <tr data-row>
+                        <td><strong><?= e($ur['student_id']) ?></strong><br><small><?= e($ur['student_name']) ?></small></td>
+                        <td><?= e($ur['department']) ?></td>
+                        <td><?= e($ur['material_name']) ?></td>
+                        <td><?= e($ur['office_name']) ?></td>
+                        <td><?= (int)$ur['quantity'] ?></td>
+                        <td><small><?= e($ur['borrowed_at']) ?></small></td>
+                        <td><span class="badge <?= $udays > 14 ? 'danger' : ($udays > 7 ? 'warning' : 'info') ?>"><?= $udays > 14 ? 'Overdue ' : '' ?><?= $udays ?>d</span></td>
+                    </tr>
+                <?php endforeach; ?>
+                </tbody>
+            </table>
+        </div>
+    <?php endif; ?>
 </div>
 
 <div class="card">
     <h2>Clearance Requests</h2>
 
+    <div class="table-toolbar" data-filter-table="reportsRequestsTable">
+        <input type="text" class="live-search-input" data-table-search placeholder="Instant filter by student, department, status...">
+        <span class="table-match-count" data-match-count></span>
+    </div>
+
     <div class="table-wrap">
-        <table>
+        <table id="reportsRequestsTable">
+            <thead>
             <tr>
-                <th>ID</th>
-                <th>Student</th>
-                <th>Department</th>
-                <th>Year</th>
-                <th>Academic Year</th>
-                <th>Semester</th>
-                <th>Status</th>
-                <th>Date</th>
+                <th data-sort-key>ID</th>
+                <th data-sort-key>Student</th>
+                <th data-sort-key>Department</th>
+                <th data-sort-key>Year</th>
+                <th data-sort-key>Academic Year</th>
+                <th data-sort-key>Semester</th>
+                <th data-sort-key>Status</th>
+                <th data-sort-key>Date</th>
             </tr>
+            </thead>
+            <tbody>
 
             <?php foreach ($recent as $r): ?>
 
-                <tr>
+                <tr data-row>
                     <td>
                         <?= $r['id'] ?>
                     </td>
@@ -332,6 +418,8 @@ require '../includes/header.php';
                 </tr>
 
             <?php endforeach; ?>
+            <tr data-dynamic-empty style="display:none"><td colspan="8" class="empty">No matching requests found.</td></tr>
+            </tbody>
 
         </table>
     </div>

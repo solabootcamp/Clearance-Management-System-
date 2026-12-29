@@ -65,7 +65,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                 $db->commit();
                 audit('LEND_MATERIAL', 'lend', (string)$lendId, 'office_id='.$officeId.' quantity='.$qty);
-                flash('success', 'Material lent successfully.');
+
+                $activeClearance = $db->prepare("SELECT id, status FROM clearance_requests WHERE student_id=? AND status IN ('PENDING','IN_PROGRESS','COMPLETED') ORDER BY id DESC LIMIT 1");
+                $activeClearance->bind_param('s', $student);
+                $activeClearance->execute();
+                $crRow = $activeClearance->get_result()->fetch_assoc();
+                $activeClearance->close();
+
+                if ($crRow) {
+                    flash('warning', 'Material lent successfully. Note: this student has a clearance request (#' . (int)$crRow['id'] . ', ' . $crRow['status'] . ') and cannot be approved until this material is returned.');
+                } else {
+                    flash('success', 'Material lent successfully.');
+                }
             } catch (Throwable $e) {
                 $db->rollback();
                 flash('danger', 'Could not record the lending transaction.');
@@ -113,7 +124,8 @@ if ($officeId) {
     $materials = $q->get_result()->fetch_all(MYSQLI_ASSOC);
 }
 
-$sql = "SELECT l.*,m.name,s.first_name,s.middle_name,s.last_name
+$sql = "SELECT l.*,m.name,s.first_name,s.middle_name,s.last_name,
+        (SELECT cr.status FROM clearance_requests cr WHERE cr.student_id = l.student_id ORDER BY cr.id DESC LIMIT 1) AS clearance_status
         FROM lends l
         JOIN materials m ON m.id=l.material_id
         JOIN students s ON s.student_id=l.student_id
@@ -132,14 +144,47 @@ if ($search !== '') {
 $q->execute();
 $rows = $q->get_result()->fetch_all(MYSQLI_ASSOC);
 
+$borrowedCount = 0;
+$overdueCount = 0;
+$returnedCount = 0;
+$unitsOut = 0;
+$nowTs = time();
+foreach ($rows as $r) {
+    if ($r['status'] === 'BORROWED') {
+        $borrowedCount++;
+        $unitsOut += (int)$r['quantity'];
+        $ts = strtotime((string)$r['borrowed_at']);
+        if ($ts && (($nowTs - $ts) / 86400) > 14) {
+            $overdueCount++;
+        }
+    } else {
+        $returnedCount++;
+    }
+}
+
 require '../includes/header.php';
 ?>
 
 <div class="page-head">
     <div>
         <h1>Material Lending</h1>
-        <div class="subtext">Office: <strong><?= e($officeName) ?></strong>. Only your office's available materials are shown.</div>
+        <div class="subtext">Office: <strong><?= e($officeName) ?></strong>. Track borrowing, overdue items, and returns.</div>
     </div>
+    <div class="actions no-print">
+        <button type="button" class="btn secondary" data-print>Print Records</button>
+    </div>
+</div>
+
+<div class="grid">
+    <div class="stat accent-warning"><span>Active Borrowed</span><strong><?= $borrowedCount ?></strong><small>Unreturned transactions</small></div>
+    <div class="stat accent-danger"><span>Overdue (&gt;14 days)</span><strong><?= $overdueCount ?></strong><small>Needs follow-up</small></div>
+    <div class="stat accent-info"><span>Units Currently Out</span><strong><?= $unitsOut ?></strong><small>Total borrowed quantity</small></div>
+    <div class="stat accent-success"><span>Returned</span><strong><?= $returnedCount ?></strong><small>Completed returns</small></div>
+</div>
+
+<div class="alert info">
+    <strong>Clearance Rule:</strong>
+    A student with any unreturned borrowed material cannot be approved for clearance in your office or receive final Registrar approval until the material is marked <strong>Returned</strong>.
 </div>
 
 <?php if (!$officeId): ?>
@@ -177,28 +222,77 @@ require '../includes/header.php';
 </div>
 
 <div class="card">
-    <h2>Lending Records</h2>
+    <div class="section-title-row">
+        <h2>Lending Records</h2>
+    </div>
+    <div class="table-toolbar" data-filter-table="lendsTable">
+        <div class="filter-pills">
+            <button type="button" class="filter-pill active" data-filter-value="all">All <span class="pill-count"><?= count($rows) ?></span></button>
+            <button type="button" class="filter-pill" data-filter-value="borrowed">Borrowed <span class="pill-count"><?= $borrowedCount ?></span></button>
+            <button type="button" class="filter-pill" data-filter-value="overdue">Overdue <span class="pill-count"><?= $overdueCount ?></span></button>
+            <button type="button" class="filter-pill" data-filter-value="returned">Returned <span class="pill-count"><?= $returnedCount ?></span></button>
+        </div>
+        <input type="text" class="live-search-input" data-table-search placeholder="Instant filter by student or material...">
+        <span class="table-match-count" data-match-count></span>
+    </div>
     <div class="table-wrap">
-        <table>
-            <tr><th>Student</th><th>Material</th><th>Qty</th><th>Borrowed</th><th>Status</th><th>Action</th></tr>
-            <?php foreach ($rows as $r): ?>
-                <tr>
-                    <td><?= e($r['student_id'].' - '.$r['first_name'].' '.$r['last_name']) ?></td>
+        <table id="lendsTable">
+            <thead>
+            <tr>
+                <th data-sort-key>Student</th>
+                <th data-sort-key>Material</th>
+                <th data-sort-key>Qty</th>
+                <th data-sort-key>Borrowed</th>
+                <th>Age</th>
+                <th data-sort-key>Clearance</th>
+                <th data-sort-key>Status</th>
+                <th>Action</th>
+            </tr>
+            </thead>
+            <tbody>
+            <?php foreach ($rows as $r):
+                $borrowedTs = strtotime((string)$r['borrowed_at']);
+                $returnedTs = !empty($r['returned_at']) ? strtotime((string)$r['returned_at']) : $nowTs;
+                $daysHeld = $borrowedTs ? max(0, (int)floor(($returnedTs - $borrowedTs) / 86400)) : 0;
+                $isOverdue = $r['status'] === 'BORROWED' && $daysHeld > 14;
+                $tags = strtolower($r['status']) . ($isOverdue ? ' overdue' : '');
+                $clrStatus = $r['clearance_status'] ?? '';
+            ?>
+                <tr data-row data-filter-tags="<?= e($tags) ?>">
+                    <td><strong><?= e($r['student_id']) ?></strong><br><small><?= e($r['first_name'].' '.$r['last_name']) ?></small></td>
                     <td><?= e($r['name']) ?></td>
                     <td><?= (int)$r['quantity'] ?></td>
-                    <td><?= e($r['borrowed_at']) ?></td>
+                    <td><small><?= e($r['borrowed_at']) ?></small><?php if (!empty($r['returned_at'])): ?><br><small class="muted">Ret: <?= e($r['returned_at']) ?></small><?php endif; ?></td>
+                    <td>
+                        <?php if ($r['status'] === 'BORROWED'): ?>
+                            <span class="badge <?= $isOverdue ? 'danger' : ($daysHeld > 7 ? 'warning' : 'info') ?>">
+                                <?= $isOverdue ? 'Overdue ' : '' ?><?= $daysHeld ?>d
+                            </span>
+                        <?php else: ?>
+                            <small class="muted"><?= $daysHeld ?>d</small>
+                        <?php endif; ?>
+                    </td>
+                    <td>
+                        <?php if ($clrStatus !== ''): ?>
+                            <?= status_badge($clrStatus) ?>
+                        <?php else: ?>
+                            <small class="muted">None</small>
+                        <?php endif; ?>
+                    </td>
                     <td><?= status_badge($r['status']) ?></td>
                     <td>
                         <?php if ($r['status'] === 'BORROWED'): ?>
                             <form method="post" class="inline-form">
                                 <input type="hidden" name="csrf" value="<?= e(csrf_token()) ?>"><input type="hidden" name="action" value="return"><input type="hidden" name="lend_id" value="<?= (int)$r['id'] ?>">
-                                <button class="btn success">Mark Returned</button>
+                                <button class="btn success sm">Mark Returned</button>
                             </form>
-                        <?php else: ?>Returned<?php endif; ?>
+                        <?php else: ?><span class="small">Returned</span><?php endif; ?>
                     </td>
                 </tr>
             <?php endforeach; ?>
-            <?php if (!$rows): ?><tr><td colspan="6" class="empty">No lending records found for your office.</td></tr><?php endif; ?>
+            <?php if (!$rows): ?><tr><td colspan="8" class="empty">No lending records found for your office.</td></tr><?php endif; ?>
+            <tr data-dynamic-empty style="display:none"><td colspan="8" class="empty">No matching lending records found.</td></tr>
+            </tbody>
         </table>
     </div>
 </div>
